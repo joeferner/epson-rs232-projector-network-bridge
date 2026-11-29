@@ -80,6 +80,8 @@ pub async fn web_task(id: usize, stack: Stack<'static>, site: &'static Site) -> 
         .route("/api/v1/bridge", get(bridge))
         .route("/api/v1/config", get(settings).post(save_settings))
         .route("/api/v1/restart", post(restart))
+        .route("/api/v1/log", get(web::console_log))
+        .route("/api/v1/debug/serial", post(debug_serial))
         .route(
             "/api/v1/ota",
             post_service(
@@ -398,6 +400,42 @@ async fn apply_settings(form: &SettingsForm) -> Result<String, String> {
     Ok(String::from(
         "Saved to the card. Restart the board to apply it.",
     ))
+}
+
+#[derive(Deserialize)]
+struct RawRequest {
+    /// Sent as-is; `\r` in the JSON string is a carriage return.
+    data: heapless::String<64>,
+    #[serde(default)]
+    listen_ms: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct RawReply {
+    sent: usize,
+    received_hex: String,
+    received_text: String,
+    error: Option<String>,
+}
+
+/// Writes raw bytes to the serial port and returns what came back, for
+/// loopback tests. Holds the port for `listen_ms` (default 500, max 5000).
+async fn debug_serial(JsonBody(request): JsonBody<RawRequest>) -> impl IntoResponse {
+    let listen = Duration::from_millis(u64::from(request.listen_ms.unwrap_or(500).min(5000)));
+    let (received, error) = match projector::raw(request.data.as_bytes(), listen).await {
+        Ok(bytes) => (bytes, None),
+        Err(e) => (alloc::vec::Vec::new(), Some(alloc::format!("{e}"))),
+    };
+    let mut hex = String::new();
+    for b in &received {
+        let _ = core::fmt::Write::write_fmt(&mut hex, format_args!("{b:02x} "));
+    }
+    Json(RawReply {
+        sent: request.data.len(),
+        received_hex: String::from(hex.trim_end()),
+        received_text: String::from_utf8_lossy(&received).into_owned(),
+        error,
+    })
 }
 
 async fn restart() -> impl IntoResponse {

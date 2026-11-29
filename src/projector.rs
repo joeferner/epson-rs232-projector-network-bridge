@@ -21,12 +21,11 @@ use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel as Queue;
 use embassy_sync::mutex::Mutex;
-use embassy_time::{Duration, Instant, Timer as AsyncTimer, with_timeout};
+use embassy_time::{Delay, Duration, Instant, Timer as AsyncTimer, with_timeout};
 use esc_vp21::{Command, Framer, PowerStatus, Reply};
 use rpi_hal::timer::Timer;
 use rpi_hal::usb::dwc2::{Channel, TransferError};
-
-use crate::pl2303::{Pl2303, RxBuffer};
+use rpi_hal::usb::pl2303::{Pl2303, RxBuffer};
 
 /// How long a wake (`\r`) may take to bring a prompt back.
 const WAKE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -40,6 +39,14 @@ const POWER_ON_TIMEOUT: Duration = Duration::from_secs(100);
 const POWER_OFF_TIMEOUT: Duration = Duration::from_secs(10);
 /// Quiet time between one reply and the next command.
 const GAP: Duration = Duration::from_millis(100);
+/// Longest a single USB transfer to the adapter may take. A bulk transfer
+/// that NAKs returns at once, so anything this slow is a transfer the host
+/// controller never finished: an async transfer has no timeout of its own.
+const READ_STALL: Duration = Duration::from_millis(250);
+const WRITE_STALL: Duration = Duration::from_secs(1);
+/// Longest anything may hold the port, so a hung transfer cannot lock out
+/// every other user of it for good.
+const PORT_HOLD_MAX: Duration = Duration::from_secs(150);
 /// How often to ask the PL2303 for received bytes while a reply is due.
 const READ_POLL: Duration = Duration::from_millis(5);
 
@@ -72,6 +79,8 @@ pub enum Error {
     Unexpected(Reply),
     /// A power or source change was asked for and never took.
     DidNotTake,
+    /// A USB transfer to the adapter never completed (`"read"`/`"write"`).
+    Stalled(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -83,6 +92,7 @@ impl fmt::Display for Error {
             Error::Refused => f.write_str("the projector refused the command (ERR)"),
             Error::Unexpected(reply) => write!(f, "unexpected reply from the projector: {reply:?}"),
             Error::DidNotTake => f.write_str("the projector did not change state"),
+            Error::Stalled(what) => write!(f, "a USB {what} to the serial adapter never completed"),
         }
     }
 }
@@ -101,6 +111,17 @@ pub struct Serial {
     rx: RxBuffer,
     framer: Framer,
     last_reply: Instant,
+    /// The first bytes received during the current exchange, and how many
+    /// arrived in all: logged on a timeout, to tell "nothing came back"
+    /// from "something came back that never ended in a prompt" (a wrong
+    /// baud rate looks like the second).
+    raw: [u8; 32],
+    raw_total: usize,
+    /// Transfer outcomes since boot, for the stall log lines.
+    reads_empty: u32,
+    reads_data: u32,
+    writes: u32,
+    stalls: u32,
 }
 
 impl Serial {
@@ -113,7 +134,74 @@ impl Serial {
             rx: RxBuffer::new(),
             framer: Framer::new(),
             last_reply: Instant::from_ticks(0),
+            raw: [0; 32],
+            raw_total: 0,
+            reads_empty: 0,
+            reads_data: 0,
+            writes: 0,
+            stalls: 0,
         }
+    }
+
+    /// One bulk IN, bounded by [`READ_STALL`].
+    async fn read_once(&mut self) -> Result<usize, Error> {
+        match with_timeout(
+            READ_STALL,
+            self.port.read(&mut self.channel, self.timer, &mut self.rx),
+        )
+        .await
+        {
+            Ok(Ok(0)) => {
+                self.reads_empty += 1;
+                Ok(0)
+            }
+            Ok(Ok(n)) => {
+                self.reads_data += 1;
+                Ok(n)
+            }
+            Ok(Err(e)) => Err(e.into()),
+            Err(_) => Err(self.stalled("read")),
+        }
+    }
+
+    /// A whole write, bounded by [`WRITE_STALL`].
+    async fn write_all(&mut self, data: &[u8]) -> Result<(), Error> {
+        match with_timeout(
+            WRITE_STALL,
+            self.port
+                .write(&mut self.channel, self.timer, &mut Delay, data),
+        )
+        .await
+        {
+            Ok(Ok(())) => {
+                self.writes += 1;
+                Ok(())
+            }
+            Ok(Err(e)) => Err(e.into()),
+            Err(_) => Err(self.stalled("write")),
+        }
+    }
+
+    fn stalled(&mut self, what: &'static str) -> Error {
+        self.stalls += 1;
+        // Every stall up to 8, then every power of two: enough to see the
+        // pattern without drowning the log.
+        if self.stalls <= 8 || self.stalls.is_power_of_two() {
+            // What the host channel last reported: CHH 0x02, NAK 0x10,
+            // ACK 0x20, NYET 0x40. A NYET here means the start-split was
+            // accepted and the stall is in the complete-split retries.
+            let index = self.channel.index();
+            logln!(
+                "projector: USB {what} stalled (stalls {}, writes ok {}, reads empty {}, reads with data {}; channel {index} last HCINT {:#06x}, seen {:#06x})",
+                self.stalls,
+                self.writes,
+                self.reads_empty,
+                self.reads_data,
+                self.channel.last_interrupt(),
+                rpi_hal::usb::dwc2::asynch::seen_interrupts(index),
+            );
+        }
+        Error::Stalled(what)
     }
 
     /// Sends `command` and waits up to `timeout` for the prompt that ends
@@ -121,34 +209,39 @@ impl Serial {
     async fn exchange(&mut self, command: Command, timeout: Duration) -> Result<Reply, Error> {
         AsyncTimer::at(self.last_reply + GAP).await;
 
-        // Anything already waiting is from an exchange that timed out; it
-        // must not be taken for this one's reply.
-        for _ in 0..8 {
-            if self
-                .port
-                .read(&mut self.channel, self.timer, &mut self.rx)
-                .await?
-                == 0
-            {
-                break;
-            }
-        }
-        self.framer.reset();
-
         let encoded = command.encode();
-        self.port
-            .write(&mut self.channel, self.timer, encoded.as_bytes())
-            .await?;
-
-        let reply = with_timeout(timeout, self.read_reply()).await;
+        // One deadline over the whole exchange, not just the reply: an async
+        // USB transfer has no timeout of its own, so a drain or write that
+        // never completes would otherwise stall the link silently. Dropping
+        // the future aborts the channel cleanly (see rpi-hal's dwc2::asynch).
+        let reply = with_timeout(timeout, async {
+            // Anything already waiting is from an exchange that timed out;
+            // it must not be taken for this one's reply.
+            for _ in 0..8 {
+                if self.read_once().await? == 0 {
+                    break;
+                }
+            }
+            self.framer.reset();
+            self.raw_total = 0;
+            self.write_all(encoded.as_bytes()).await?;
+            self.read_reply().await
+        })
+        .await;
         self.last_reply = Instant::now();
         match reply {
             Ok(Ok(reply)) => Ok(reply),
-            Ok(Err(e)) => Err(e),
+            Ok(Err(e)) => {
+                logln!("projector: {encoded:?} failed: {e}");
+                Err(e)
+            }
             Err(_) => {
+                let kept = self.raw_total.min(self.raw.len());
                 logln!(
-                    "projector: no reply to {encoded:?} in {} s",
-                    timeout.as_secs()
+                    "projector: no reply to {encoded:?} in {} s ({} bytes received: {:02x?})",
+                    timeout.as_secs(),
+                    self.raw_total,
+                    &self.raw[..kept]
                 );
                 Err(Error::Timeout)
             }
@@ -157,15 +250,16 @@ impl Serial {
 
     async fn read_reply(&mut self) -> Result<Reply, Error> {
         loop {
-            let n = self
-                .port
-                .read(&mut self.channel, self.timer, &mut self.rx)
-                .await?;
+            let n = self.read_once().await?;
             if n == 0 {
                 AsyncTimer::after(READ_POLL).await;
                 continue;
             }
             for &byte in &self.rx.0[..n] {
+                if let Some(slot) = self.raw.get_mut(self.raw_total) {
+                    *slot = byte;
+                }
+                self.raw_total += 1;
                 if let Some(reply) = self.framer.push(byte) {
                     return Ok(reply);
                 }
@@ -181,6 +275,11 @@ impl Serial {
                 let _ = self.exchange(Command::Wake, WAKE_TIMEOUT).await;
                 self.exchange(command, QUERY_TIMEOUT).await
             }
+            // A query is always answered with a value before the prompt, so
+            // a bare prompt is one left over from something earlier (a wake,
+            // or a reply to a command sent before a reboot) that arrived
+            // after the drain. Ask again; this time the reply is ours.
+            Ok(Reply::Ok) => self.exchange(command, QUERY_TIMEOUT).await,
             other => other,
         }
         .and_then(|reply| match reply {
@@ -251,6 +350,21 @@ impl Serial {
                 (Command::PowerOff, POWER_OFF_TIMEOUT)
             };
             logln!("projector: {command:?} (attempt {attempt})");
+            // The projector holds back its prompt for `PWR ON` until warm-up
+            // is over, and nothing else may be sent meanwhile, so the real
+            // state cannot be read for up to a minute or more. Publish the
+            // transition now, so Home Assistant's switch follows the click
+            // instead of springing back to "off" for the whole warm-up.
+            // Whatever happens next re-reads the real state over this.
+            update(|s| {
+                s.power = Some(if on {
+                    PowerStatus::Warmup
+                } else {
+                    PowerStatus::Cooldown
+                });
+                s.source = None;
+                s.mute = None;
+            });
             match self.exchange(command, timeout).await {
                 // A slow prompt is not a failure: re-read the state.
                 Ok(Reply::Ok) | Err(Error::Timeout) => {
@@ -437,7 +551,7 @@ fn record<T>(result: &Result<T, Error>) {
             s.reachable = true;
             s.updated = Some(Instant::now());
         }),
-        Err(Error::Timeout | Error::Usb(_)) => update(|s| s.reachable = false),
+        Err(Error::Timeout | Error::Usb(_) | Error::Stalled(_)) => update(|s| s.reachable = false),
         Err(Error::Absent) => {}
     }
 }
@@ -448,7 +562,16 @@ async fn with_port<T>(f: impl AsyncFnOnce(&mut Serial) -> Result<T, Error>) -> R
     let Some(serial) = port.as_mut() else {
         return Err(Error::Absent);
     };
-    let result = f(serial).await;
+    let result = match with_timeout(PORT_HOLD_MAX, f(serial)).await {
+        Ok(result) => result,
+        Err(_) => {
+            logln!(
+                "projector: an operation held the port past {} s; abandoned",
+                PORT_HOLD_MAX.as_secs()
+            );
+            Err(Error::Timeout)
+        }
+    };
     record(&result);
     result
 }
@@ -466,6 +589,27 @@ pub async fn status() -> Result<(PowerStatus, Option<u8>), Error> {
             None
         };
         Ok((power, source))
+    })
+    .await
+}
+
+/// Writes `data` as-is and returns whatever arrives in the next `listen`.
+/// For diagnosing the link (a loopback plug, a terminal on the far end),
+/// not for talking to the projector.
+pub async fn raw(data: &[u8], listen: Duration) -> Result<alloc::vec::Vec<u8>, Error> {
+    with_port(async |serial| {
+        serial.write_all(data).await?;
+        let mut received = alloc::vec::Vec::new();
+        let deadline = Instant::now() + listen;
+        while Instant::now() < deadline {
+            let n = serial.read_once().await?;
+            if n == 0 {
+                AsyncTimer::after(READ_POLL).await;
+            } else {
+                received.extend_from_slice(&serial.rx.0[..n]);
+            }
+        }
+        Ok(received)
     })
     .await
 }
@@ -526,6 +670,15 @@ pub async fn command_task() -> ! {
 #[embassy_executor::task]
 pub async fn poll_task() -> ! {
     let mut lamp_due = Instant::now();
+    logln!("projector: polling");
+    // A wake before the first real query. Opening the adapter can put a few
+    // NUL bytes on the line, and the projector may still be answering
+    // something sent before this board rebooted; a bare `\r` and its prompt
+    // soak both up, so the first `PWR?` is not the one that pays for them.
+    if let Some(serial) = PORT.lock().await.as_mut() {
+        let _ = serial.exchange(Command::Wake, WAKE_TIMEOUT).await;
+    }
+    let mut first = true;
     loop {
         let lamp = Instant::now() >= lamp_due;
         if let Ok(mut port) = PORT.try_lock()
@@ -533,6 +686,13 @@ pub async fn poll_task() -> ! {
         {
             let result = serial.refresh(lamp).await;
             record(&result);
+            if first {
+                first = false;
+                match &result {
+                    Ok(()) => logln!("projector: answering, {:?}", snapshot().power),
+                    Err(e) => logln!("projector: first poll failed: {e}"),
+                }
+            }
             match result {
                 Ok(()) if lamp => lamp_due = Instant::now() + LAMP_POLL,
                 Ok(()) => {}

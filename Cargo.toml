@@ -36,9 +36,12 @@ rpi-hal-embassy = { version = "0.11.0", default-features = false, features = [
     "irq-dispatch",
 ] }
 # The bring-up every board does: console, heap, the card and its settings
-# file, Ethernet discovery, the web server with OTA, and mDNS.
+# file, Ethernet discovery, the web server with OTA, and mDNS. `console-ring`
+# keeps the console in RAM for `GET /api/v1/log`, since nothing is usually
+# on the UART.
 rpi-kickstart = { version = "0.5.0", default-features = false, features = [
     "console",
+    "console-ring",
     "heap",
     "entropy",
     "config",

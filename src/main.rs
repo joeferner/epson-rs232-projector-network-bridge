@@ -14,7 +14,7 @@
 //! ```
 //!
 //! The projector speaks Epson's ESC/VP21 over 9600 8N1 ([`esc_vp21`]). This
-//! board owns the cable through a PL2303 USB-serial adapter ([`pl2303`]),
+//! board owns the cable through a PL2303 USB-serial adapter ([`rpi_hal::usb::pl2303`]),
 //! and offers it two ways:
 //!
 //! - **HTTP** ([`web`]): the `/api/v1/status`, `/api/v1/power` and
@@ -46,7 +46,6 @@ extern crate rpi_kickstart;
 
 mod config;
 mod mqtt;
-mod pl2303;
 mod projector;
 mod storage;
 mod web;
@@ -61,15 +60,15 @@ use rpi_hal::usb::dwc2::Dwc2Host;
 use rpi_hal::usb::ethernet::EthernetAsync;
 use rpi_hal::usb::lan7800::Lan7800;
 use rpi_hal::usb::lan9514::Lan9514;
+use rpi_hal::usb::pl2303::{LineCoding, Pl2303};
 use rpi_hal::{halt, irq, lic::Lic, pac, timer::Timer, uart::Uart, usb};
 use rpi_hal_embassy::channel as ch;
 use rpi_hal_embassy::ethernet::{EthernetConfig, EthernetRunner};
 use rpi_hal_embassy::{Executor, time_driver};
+use rpi_kickstart::console::ring;
 use rpi_kickstart::net::{self, Interface};
 use rpi_kickstart::site::Site;
 use static_cell::StaticCell;
-
-use crate::pl2303::{LineCoding, Pl2303};
 
 /// The firmware's version, reported on the console, the status API and to
 /// Home Assistant.
@@ -91,7 +90,7 @@ const SOCKETS: usize = web::POOL_SIZE + 5;
 /// Longest hostname `embassy-net` puts in DHCP option 12.
 const DHCP_HOSTNAME_MAX: usize = 32;
 
-static UART: StaticCell<Uart> = StaticCell::new();
+static UART: StaticCell<ring::Tee<Uart>> = StaticCell::new();
 static TIMER: StaticCell<Timer> = StaticCell::new();
 static DWC2: StaticCell<Dwc2Host> = StaticCell::new();
 static STATE: StaticCell<ch::State<MTU, RX_QUEUE, TX_QUEUE>> = StaticCell::new();
@@ -119,7 +118,10 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 pub extern "C" fn kmain() -> ! {
     let peripherals = unsafe { pac::Peripherals::steal() };
     rpi_kickstart::console::init(
-        UART.init(Uart::init(&peripherals.GPIO, peripherals.UART0)),
+        UART.init(ring::Tee::new(Uart::init(
+            &peripherals.GPIO,
+            peripherals.UART0,
+        ))),
         || embassy_time::Instant::now().as_micros(),
     );
     logln!("epson bridge {VERSION}: starting");
@@ -139,22 +141,23 @@ pub extern "C" fn kmain() -> ! {
 
     // The card: settings and the web pages, then kept mounted for the
     // settings page and OTA.
-    let (settings, site) = match storage::load(&peripherals.GPIO, &mut mailbox, timer) {
-        Ok((text, mut volume)) => {
-            let settings = load_settings(text);
-            let site = load_site(&mut volume);
-            if storage::CARD.install(volume).is_err() {
-                logln!("storage: card already installed");
+    let (settings, site) =
+        match storage::load(&peripherals.GPIO, peripherals.EMMC, &mut mailbox, timer) {
+            Ok((text, mut volume)) => {
+                let settings = load_settings(text);
+                let site = load_site(&mut volume);
+                if storage::CARD.install(volume).is_err() {
+                    logln!("storage: card already installed");
+                }
+                (settings, site)
             }
-            (settings, site)
-        }
-        Err(e) => {
-            logln!("storage: no card ({e:?}); running on defaults with no pages");
-            let settings = config::Config::default();
-            config::install(settings);
-            (settings, Site::default())
-        }
-    };
+            Err(e) => {
+                logln!("storage: no card ({e:?}); running on defaults with no pages");
+                let settings = config::Config::default();
+                config::install(settings);
+                (settings, Site::default())
+            }
+        };
     let site: &'static Site = SITE.init(site);
     set_hostname(settings.hostname);
 
@@ -185,7 +188,7 @@ pub extern "C" fn kmain() -> ! {
             if serial.is_some() {
                 return;
             }
-            match Pl2303::from_device(channel, timer, device, LineCoding::EPSON) {
+            match Pl2303::from_device(channel, timer, device, LineCoding::eight_n_one(9600)) {
                 Ok(Some(port)) => {
                     logln!(
                         "serial: PL2303 ({:?}) at address {}, 9600 8N1",
