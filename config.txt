@@ -1,0 +1,6 @@
+# Start in AArch32, so the firmware loads kernel7.img. A rev 1.1 Pi 2 has no
+# other mode, but a rev 1.2 (BCM2837) does.
+arm_64bit=0
+# The PL011 console's divisors assume a 48 MHz reference clock.
+init_uart_clock=48000000
+disable_splash=1

@@ -1,0 +1,8 @@
+[package]
+name = "esc-vp21"
+version = "0.1.0"
+edition = "2024"
+description = "Epson ESC/VP21 projector control protocol: commands, reply framing and codes. no_std, no dependencies."
+publish = false
+
+[dependencies]
