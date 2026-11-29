@@ -1,0 +1,12 @@
+# Plain `cargo build` targets the board rather than the host. The protocol
+# crate's tests run on the host with an explicit `--target` (`make test`).
+[build]
+target = "armv7a-none-eabi"
+
+# The linker script comes from rpi-hal, published on the linker search path
+# as `rpi-link.x`, linking at 0x8000 for a 32-bit kernel7.img.
+#
+# Ignored outright if a `RUSTFLAGS` environment variable is set, and the
+# symptom is `undefined symbol: __bss_end`.
+[target.armv7a-none-eabi]
+rustflags = ["-C", "link-arg=-Trpi-link.x"]

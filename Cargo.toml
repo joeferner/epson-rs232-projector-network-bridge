@@ -1,25 +1,121 @@
 [package]
 name = "epson-rs232-projector-network-bridge"
-version = "0.1.0"
-edition = "2021"
+version = "0.2.0"
+edition = "2024"
+description = "Bare-metal Raspberry Pi 2 bridge between an Epson projector's RS-232 port and the network (HTTP + Home Assistant over MQTT), built on rpi-hal"
+publish = false
+
+[workspace]
+members = [".", "esc-vp21"]
 
 [dependencies]
-anyhow = "1.0.89"
-axum = "0.7.7"
-bytes = "1.7.2"
-futures = "0.3.31"
-log = "0.4.22"
-log4rs = "1.3.0"
-num-derive = "0.4.2"
-num-traits = "0.2.19"
-serde = "1.0.210"
-serde_json = "1.0.128"
-serde_yml = "0.0.12"
-tokio = { version = "1.40.0", features = ["full"] }
-tokio-serial = { version = "5.4.4", features = ["libudev"] }
-tokio-util = { version = "0.7.12", features = ["codec"] }
-utoipa = { version = "4.2.3", features = ["axum_extras"] }
-utoipa-swagger-ui = { version = "7.1.0", features = ["axum"] }
-utoipa-redoc = { version = "4.0.0", features = ["axum"] }
-serialport = { version = "*", features = ["usbportinfo-interface"] }
-tokio-stream = "0.1.16"
+# The ESC/VP21 protocol: commands, replies and the projector's codes. A
+# separate crate with no hardware dependencies so it can be unit-tested on
+# the host (`make test`), which this firmware crate cannot be.
+esc-vp21 = { path = "esc-vp21" }
+
+# The SoC. `bcm2837` is the Pi 2's peripheral map (a rev 1.1 board is a
+# BCM2836, which shares it). `async` gives the DWC2 USB host its
+# interrupt-driven transfers, which the PL2303 serial adapter is driven
+# with. `resident-fat` is the SD card's filesystem. `fault-report` turns a
+# data abort into a console line instead of a silent park.
+rpi-hal = { version = "0.11.0", default-features = false, features = [
+    "bcm2837",
+    "rt",
+    "mmu",
+    "async",
+    "resident-fat",
+    "fault-report",
+] }
+# The embassy time driver and executor, the `embassy-net` adapter over the
+# LAN9514 (`embassy-net-driver`, which also turns on USB in the interrupt
+# dispatch), and the `__irq_handler` that services both (`irq-dispatch`).
+rpi-hal-embassy = { version = "0.11.0", default-features = false, features = [
+    "bcm2837",
+    "embassy-net-driver",
+    "irq-dispatch",
+] }
+# The bring-up every board does: console, heap, the card and its settings
+# file, Ethernet discovery, the web server with OTA, and mDNS. `console-ring`
+# keeps the console in RAM for `GET /api/v1/log`, since nothing is usually
+# on the UART.
+rpi-kickstart = { version = "0.5.0", default-features = false, features = [
+    "console",
+    "console-ring",
+    "heap",
+    "entropy",
+    "config",
+    "storage",
+    "site",
+    "web",
+    "ota",
+    "mdns",
+    "net",
+    "ethernet",
+] }
+# The OTA bundle format the web upload accepts.
+rpi-loader-ota = { version = "0.3", default-features = false, features = [
+    "apply",
+] }
+
+embassy-executor = "0.10.0"
+embassy-time = { version = "0.5.1", default-features = false }
+embassy-sync = "0.7"
+embassy-futures = { version = "0.1", default-features = false }
+embassy-net = { version = "0.9.1", default-features = false, features = [
+    "dhcpv4",
+    "dhcpv4-hostname",
+    "dns",
+    "medium-ethernet",
+    "proto-ipv4",
+    "tcp",
+    "udp",
+    "multicast",
+    "auto-icmp-echo-reply",
+] }
+picoserve = { version = "0.19", default-features = false, features = [
+    "embassy",
+    "json",
+] }
+# MQTT 5 to the broker Home Assistant reads (rumqttd's v5 listener).
+rust-mqtt = { version = "0.6", default-features = false, features = [
+    "v5",
+    "alloc",
+] }
+serde = { version = "1", default-features = false, features = [
+    "alloc",
+    "derive",
+] }
+heapless = { version = "0.9", default-features = false, features = ["serde"] }
+resident-fat = { version = "0.3.0", default-features = false, features = [
+    "mbr",
+] }
+critical-section = { version = "1.2.0", default-features = false }
+static_cell = "2.1.1"
+
+# The rpi-hal changes this board needs are merged but not released yet:
+#
+# - rpi-kickstart's `net::Hardware::other_usb` (joeferner/rpi-hal#187), so
+#   the Ethernet walk hands over the PL2303 sharing the LAN9514's bus;
+# - rpi-kickstart's `console-ring` (#188), behind `GET /api/v1/log`;
+# - rpi-hal's `usb::pl2303` (#189) and the `class_out` it needs (#186); and
+# - rpi-hal's fixes for split OUT transfers (#185) and mailbox buffers
+#   (#184), without which the serial link and the SD card do not work.
+#
+# Until a release carries them, every rpi-hal crate comes from rpi-hal's
+# `main` branch, at the commit Cargo.lock pins (`cargo update -p rpi-hal`
+# moves it). All four are patched together so the graph holds exactly one
+# rpi-hal. Drop this table once the release is out.
+[patch.crates-io]
+rpi-hal = { git = "https://github.com/joeferner/rpi-hal", branch = "main" }
+rpi-hal-embassy = { git = "https://github.com/joeferner/rpi-hal", branch = "main" }
+rpi-kickstart = { git = "https://github.com/joeferner/rpi-hal", branch = "main" }
+rpi-loader-ota = { git = "https://github.com/joeferner/rpi-hal", branch = "main" }
+
+# There is no unwinder on bare metal.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+debug = true

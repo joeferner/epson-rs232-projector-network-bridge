@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Epson Projector</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>Epson Projector</h1>
+    <span id="link" class="pill">…</span>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>Projector</h2>
+      <dl>
+        <dt>Power</dt><dd id="power">…</dd>
+        <dt>Source</dt><dd id="source">…</dd>
+        <dt>Picture mute</dt><dd id="mute">…</dd>
+        <dt>Lamp hours</dt><dd id="lamp">…</dd>
+        <dt>Error code</dt><dd id="error">…</dd>
+      </dl>
+      <div class="row">
+        <button data-power="on">Power on</button>
+        <button data-power="off">Power off</button>
+      </div>
+      <div class="row">
+        <select id="source-select" aria-label="Source"></select>
+        <button id="source-set">Select source</button>
+      </div>
+      <div class="row">
+        <button data-mute="true">Mute picture</button>
+        <button data-mute="false">Unmute</button>
+      </div>
+      <p id="busy" class="note" hidden>Waiting on the projector… a power change can take a minute.</p>
+    </section>
+
+    <section class="card">
+      <h2>Bridge</h2>
+      <dl>
+        <dt>Version</dt><dd id="version">…</dd>
+        <dt>Uptime</dt><dd id="uptime">…</dd>
+        <dt>Serial adapter</dt><dd id="adapter">…</dd>
+        <dt>Home Assistant (MQTT)</dt><dd id="mqtt">…</dd>
+      </dl>
+    </section>
+
+    <section class="card">
+      <h2>Settings</h2>
+      <form id="settings">
+        <label>Hostname <input name="hostname" autocomplete="off"></label>
+        <label>MQTT host <input name="mqtt_host" placeholder="leave empty for HTTP only" autocomplete="off"></label>
+        <label>MQTT port <input name="mqtt_port" inputmode="numeric" placeholder="1883"></label>
+        <label>Discovery prefix <input name="mqtt_discovery_prefix" placeholder="homeassistant"></label>
+        <div class="row">
+          <button type="submit">Save</button>
+          <button type="button" id="restart">Restart</button>
+        </div>
+        <p id="settings-note" class="note"></p>
+      </form>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

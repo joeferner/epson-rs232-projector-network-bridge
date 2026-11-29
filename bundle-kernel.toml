@@ -1,0 +1,8 @@
+# The kernel alone, for `make bundle-kernel`.
+magic = "EPSN"
+name = "epson-kernel"
+max_entries = 32
+
+[kernel]
+source = "target/kernel7.img"
+dest = "KERNEL7.IMG"

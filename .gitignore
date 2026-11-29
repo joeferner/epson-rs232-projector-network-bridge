@@ -1,1 +1,13 @@
-target/
+/target
+
+# Raspberry Pi's boot firmware, fetched by `make firmware` and checked against
+# firmware.sha256 (which is checked in).
+/vendor
+
+# The live settings for this board. Copy epson.toml.example to epson.toml;
+# `make sdcard` prefers it over the example.
+/epson.toml
+
+# Local checkouts of the reference projects (rpi-hal is patched in from here
+# until its changes are released; see Cargo.toml).
+tmp/
