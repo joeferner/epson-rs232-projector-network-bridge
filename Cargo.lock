@@ -367,7 +367,6 @@ dependencies = [
  "rpi-hal-embassy",
  "rpi-kickstart",
  "rpi-loader-ota",
- "rust-mqtt",
  "serde",
  "static_cell",
 ]
@@ -671,7 +670,7 @@ dependencies = [
 [[package]]
 name = "rpi-hal"
 version = "0.11.0"
-source = "git+https://github.com/joeferner/rpi-hal?branch=main#90b6b09235e4f597bad1b71798d592a693ac4d18"
+source = "git+https://github.com/joeferner/rpi-hal?branch=main#7987580cccee8e498cb3aed95b0e15700dcda4d6"
 dependencies = [
  "bcm2837-lpa",
  "critical-section",
@@ -685,7 +684,7 @@ dependencies = [
 [[package]]
 name = "rpi-hal-embassy"
 version = "0.11.0"
-source = "git+https://github.com/joeferner/rpi-hal?branch=main#90b6b09235e4f597bad1b71798d592a693ac4d18"
+source = "git+https://github.com/joeferner/rpi-hal?branch=main#7987580cccee8e498cb3aed95b0e15700dcda4d6"
 dependencies = [
  "critical-section",
  "embassy-executor",
@@ -700,9 +699,10 @@ dependencies = [
 [[package]]
 name = "rpi-kickstart"
 version = "0.5.0"
-source = "git+https://github.com/joeferner/rpi-hal?branch=main#90b6b09235e4f597bad1b71798d592a693ac4d18"
+source = "git+https://github.com/joeferner/rpi-hal?branch=main#7987580cccee8e498cb3aed95b0e15700dcda4d6"
 dependencies = [
  "critical-section",
+ "embassy-futures",
  "embassy-net",
  "embassy-sync 0.8.0",
  "embassy-time",
@@ -713,6 +713,7 @@ dependencies = [
  "rlsf",
  "rpi-hal",
  "rpi-loader-ota",
+ "rust-mqtt",
  "serde",
  "serde_ignored",
  "toml",
@@ -721,7 +722,7 @@ dependencies = [
 [[package]]
 name = "rpi-loader-ota"
 version = "0.3.1"
-source = "git+https://github.com/joeferner/rpi-hal?branch=main#90b6b09235e4f597bad1b71798d592a693ac4d18"
+source = "git+https://github.com/joeferner/rpi-hal?branch=main#7987580cccee8e498cb3aed95b0e15700dcda4d6"
 dependencies = [
  "crc",
  "resident-fat",

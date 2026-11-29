@@ -38,7 +38,8 @@ rpi-hal-embassy = { version = "0.11.0", default-features = false, features = [
 # The bring-up every board does: console, heap, the card and its settings
 # file, Ethernet discovery, the web server with OTA, and mDNS. `console-ring`
 # keeps the console in RAM for `GET /api/v1/log`, since nothing is usually
-# on the UART.
+# on the UART. `mqtt` is the Home Assistant session (shared with the IR
+# receiver board).
 rpi-kickstart = { version = "0.5.0", default-features = false, features = [
     "console",
     "console-ring",
@@ -50,6 +51,7 @@ rpi-kickstart = { version = "0.5.0", default-features = false, features = [
     "web",
     "ota",
     "mdns",
+    "mqtt",
     "net",
     "ethernet",
 ] }
@@ -77,11 +79,6 @@ picoserve = { version = "0.19", default-features = false, features = [
     "embassy",
     "json",
 ] }
-# MQTT 5 to the broker Home Assistant reads (rumqttd's v5 listener).
-rust-mqtt = { version = "0.6", default-features = false, features = [
-    "v5",
-    "alloc",
-] }
 serde = { version = "1", default-features = false, features = [
     "alloc",
     "derive",
@@ -94,13 +91,9 @@ critical-section = { version = "1.2.0", default-features = false }
 static_cell = "2.1.1"
 
 # The rpi-hal changes this board needs are merged but not released yet:
-#
-# - rpi-kickstart's `net::Hardware::other_usb` (joeferner/rpi-hal#187), so
-#   the Ethernet walk hands over the PL2303 sharing the LAN9514's bus;
-# - rpi-kickstart's `console-ring` (#188), behind `GET /api/v1/log`;
-# - rpi-hal's `usb::pl2303` (#189) and the `class_out` it needs (#186); and
-# - rpi-hal's fixes for split OUT transfers (#185) and mailbox buffers
-#   (#184), without which the serial link and the SD card do not work.
+# the PL2303 driver, `net::Hardware::other_usb`, `console-ring`, the
+# split-OUT and mailbox fixes (joeferner/rpi-hal #184-#189) and
+# rpi-kickstart's shared `mqtt` session (#191).
 #
 # Until a release carries them, every rpi-hal crate comes from rpi-hal's
 # `main` branch, at the commit Cargo.lock pins (`cargo update -p rpi-hal`
