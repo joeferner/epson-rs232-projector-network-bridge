@@ -9,7 +9,8 @@ use alloc::string::String;
 use core::cell::RefCell;
 
 use critical_section::Mutex;
-use rpi_kickstart::config::{self as settings, At, Invalid, Problem, Spanned, value};
+use rpi_kickstart::config::{self as settings, At, MqttSettings, Problem, Spanned, value};
+use rpi_kickstart::mqtt::MqttConfig;
 
 use crate::storage::Volume;
 
@@ -45,7 +46,7 @@ pub fn current() -> Option<Config<'static>> {
 #[derive(Clone, Copy)]
 pub struct Config<'a> {
     pub hostname: &'a str,
-    pub mqtt: Option<Mqtt<'a>>,
+    pub mqtt: Option<MqttConfig<'a>>,
 }
 
 impl Default for Config<'_> {
@@ -57,68 +58,14 @@ impl Default for Config<'_> {
     }
 }
 
-/// The MQTT broker Home Assistant reads.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Mqtt<'a> {
-    pub host: &'a str,
-    pub port: u16,
-    pub discovery_prefix: &'a str,
-}
-
-impl Mqtt<'_> {
-    pub const DEFAULT_PORT: u16 = 1883;
-    pub const DEFAULT_DISCOVERY_PREFIX: &'static str = "homeassistant";
-}
-
 /// The file as TOML has it, before checking.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct File {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hostname: Option<Spanned<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub mqtt: Option<MqttTable>,
-}
-
-/// `[mqtt]`.
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct MqttTable {
-    pub host: Spanned<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub port: Option<Spanned<u16>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub discovery_prefix: Option<Spanned<String>>,
-}
-
-impl MqttTable {
-    fn check(&self) -> Result<Mqtt<'static>, Problem> {
-        let mut mqtt = Mqtt {
-            host: leak(value::host(self.host.as_ref()).at(&self.host)?),
-            port: Mqtt::DEFAULT_PORT,
-            discovery_prefix: Mqtt::DEFAULT_DISCOVERY_PREFIX,
-        };
-        if let Some(port) = &self.port {
-            mqtt.port = match *port.as_ref() {
-                0 => Err(Invalid::expected("a port from 1 to 65535")),
-                port => Ok(port),
-            }
-            .at(port)?;
-        }
-        if let Some(prefix) = &self.discovery_prefix {
-            mqtt.discovery_prefix = leak(topic_prefix(prefix.as_ref()).at(prefix)?);
-        }
-        Ok(mqtt)
-    }
-}
-
-fn topic_prefix(v: &str) -> Result<&str, Invalid> {
-    const EXPECTED: Invalid = Invalid::expected(
-        "a topic prefix: printable ASCII with no spaces, no `+` or `#`, and no `/` at either end",
-    );
-    let v = value::word(v).map_err(|_| EXPECTED)?;
-    if v.contains(['+', '#']) || v.starts_with('/') || v.ends_with('/') {
-        return Err(EXPECTED);
-    }
-    Ok(v)
+    /// `[mqtt]`, rpi-kickstart's shared table.
+    pub mqtt: Option<MqttSettings>,
 }
 
 /// Parses and checks the file's text.
@@ -136,7 +83,7 @@ fn check(file: &File) -> Result<Config<'static>, Problem> {
         config.hostname = leak(value::label(name.as_ref()).at(name)?);
     }
     if let Some(mqtt) = &file.mqtt {
-        config.mqtt = Some(mqtt.check()?);
+        config.mqtt = Some(mqtt.check()?.leak());
     }
     Ok(config)
 }

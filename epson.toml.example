@@ -22,3 +22,6 @@ host = "192.168.68.10"
 port = 31884
 # Must match Home Assistant's MQTT discovery prefix. Default "homeassistant".
 #discovery_prefix = "homeassistant"
+# The device's name in Home Assistant. Up to 64 characters. Changing it
+# renames the device, not its entities. Default "Epson projector".
+#device_name = "Epson projector"

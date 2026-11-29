@@ -36,9 +36,10 @@ make pre-commit # build, fmt, clippy, test, kernel
 
 > **rpi-hal comes from its `main` branch on GitHub** until a release carries
 > what this board needs: the PL2303 driver, `net::Hardware::other_usb`,
-> `console-ring`, and the split-OUT and mailbox fixes (joeferner/rpi-hal
-> #184–#189). `Cargo.lock` pins the commit; `cargo update -p rpi-hal` moves
-> it. See `[patch.crates-io]` in `Cargo.toml`.
+> `console-ring`, the split-OUT and mailbox fixes (joeferner/rpi-hal
+> #184–#189) and rpi-kickstart's shared `mqtt` session (#191). `Cargo.lock`
+> pins the commit; `cargo update -p rpi-hal` moves it. See
+> `[patch.crates-io]` in `Cargo.toml`.
 
 ## First card
 
@@ -116,7 +117,9 @@ configuration on its side:
 
 The topics live under `epson/<hostname>/`: `status` (online/offline, also the
 MQTT will), `state` (one retained JSON object), and `power/set`, `source/set`
-and `mute/set` for commands. The broker must speak MQTT 5; for rumqttd in the
+and `mute/set` for commands. `device_name` in `[mqtt]` renames the device
+(default "Epson projector"). The MQTT session is rpi-kickstart's `mqtt`
+feature, shared with the IR receiver board. The broker must speak MQTT 5; for rumqttd in the
 home cluster, that's port 31884.
 
 ## Layout
@@ -124,10 +127,9 @@ home cluster, that's port 31884.
 | Path | |
 |---|---|
 | `src/main.rs` | bring-up: console, heap, card, USB walk, network, tasks |
-| `src/pl2303.rs` | PL2303 USB-serial class driver |
 | `src/projector.rs` | the serial link, polling, power/source sequencing |
 | `src/web.rs` | HTTP routes |
-| `src/mqtt.rs` | Home Assistant discovery and commands |
+| `src/mqtt.rs` | Home Assistant entities, state and commands (the session is `rpi_kickstart::mqtt`) |
 | `src/config.rs`, `src/storage.rs` | `epson.toml` on the SD card |
 | `esc-vp21/` | the protocol: commands, reply framing, codes (host-tested) |
 | `docs/epson-esc-vp21.md` | protocol reference, sources, and timing |

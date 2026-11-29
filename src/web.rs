@@ -31,7 +31,7 @@ use picoserve::Router;
 use picoserve::extract::Json as JsonBody;
 use picoserve::response::{IntoResponse, Json, StatusCode};
 use picoserve::routing::{get, post, post_service};
-use rpi_kickstart::config::unspanned;
+use rpi_kickstart::config::{MqttSettings, unspanned};
 use rpi_kickstart::site::Site;
 use rpi_kickstart::{ota, web};
 use rpi_loader_ota::Format;
@@ -303,6 +303,7 @@ struct SettingsView {
     mqtt_host: String,
     mqtt_port: String,
     mqtt_discovery_prefix: String,
+    mqtt_device_name: String,
 }
 
 async fn settings() -> impl IntoResponse {
@@ -319,6 +320,11 @@ async fn settings() -> impl IntoResponse {
         mqtt_discovery_prefix: config
             .mqtt
             .map(|m| String::from(m.discovery_prefix))
+            .unwrap_or_default(),
+        mqtt_device_name: config
+            .mqtt
+            .and_then(|m| m.device_name)
+            .map(String::from)
             .unwrap_or_default(),
     });
     let status = if view.is_some() {
@@ -339,6 +345,8 @@ struct SettingsForm {
     mqtt_port: heapless::String<8>,
     #[serde(default)]
     mqtt_discovery_prefix: heapless::String<128>,
+    #[serde(default)]
+    mqtt_device_name: heapless::String<256>,
 }
 
 #[derive(Serialize)]
@@ -375,10 +383,12 @@ async fn apply_settings(form: &SettingsForm) -> Result<String, String> {
             })?)),
         };
         let prefix = form.mqtt_discovery_prefix.trim();
-        Some(config::MqttTable {
-            host: unspanned(String::from(host)),
+        let device_name = form.mqtt_device_name.trim();
+        Some(MqttSettings {
             port,
             discovery_prefix: (!prefix.is_empty()).then(|| unspanned(String::from(prefix))),
+            device_name: (!device_name.is_empty()).then(|| unspanned(String::from(device_name))),
+            ..MqttSettings::new(host)
         })
     };
     let hostname = match form.hostname.trim() {

@@ -1,10 +1,11 @@
 //! Home Assistant, over MQTT 5 with discovery.
 //!
-//! One task holds one connection to the broker named in `[mqtt]`. On
-//! connect it publishes, retained, a discovery config per entity under
-//! `<prefix>/<component>/epson-<mac>/<key>/config`; Home Assistant builds a
-//! device from them with nothing configured on its side. It re-announces
-//! when Home Assistant restarts (`<prefix>/status` = `online`).
+//! The session itself (connecting with a will, a retained `online`,
+//! re-announcing when Home Assistant restarts, keep-alive, reconnecting) is
+//! [`rpi_kickstart::mqtt`]'s, shared with the IR receiver board. This is
+//! what is particular to the projector: a discovery config per entity under
+//! `<prefix>/<component>/epson-<mac>/<key>/config`, the state, and the
+//! commands.
 //!
 //! # Topics
 //!
@@ -31,36 +32,19 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::convert::Infallible;
-use core::fmt::{self, Write as _};
-use core::num::NonZero;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::fmt::Write as _;
 
-use embassy_futures::select::{Either, select};
 use embassy_net::Stack;
-use embassy_net::dns::{self, DnsQueryType};
-use embassy_net::tcp::{ConnectError, TcpSocket};
-use embassy_time::{Duration, Instant, Timer, with_timeout};
+use embassy_time::{Duration, Instant, Timer};
 use esc_vp21::{PowerStatus, Source};
-use rust_mqtt::buffer::AllocBuffer;
-use rust_mqtt::client::event::Event;
-use rust_mqtt::client::options::{
-    ConnectOptions, DisconnectOptions, PublicationOptions, SubscriptionOptions, TopicReference,
-    WillOptions,
-};
-use rust_mqtt::client::{Client, MqttError};
-use rust_mqtt::config::KeepAlive;
-use rust_mqtt::types::{MqttBinary, MqttString, TopicFilter, TopicName};
+use rpi_kickstart::mqtt::{self, Board, Device, Json, Message, MqttConfig, Topics};
 
-use crate::config::Mqtt;
 use crate::projector::{self, Request};
 
-const KEEP_ALIVE: NonZero<u16> = NonZero::new(60).unwrap();
-const MAX_PACKET: NonZero<u32> = NonZero::new(4096).unwrap();
-const SOCKET_BUFFER: usize = 2048;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const FIRST_RETRY: Duration = Duration::from_secs(2);
-const MAX_RETRY: Duration = Duration::from_secs(60);
+/// The device's name in Home Assistant when `[mqtt] device_name` is not set.
+pub const DEFAULT_DEVICE_NAME: &str = "Epson projector";
+
+/// How often the state is checked for changes.
 const TICK: Duration = Duration::from_millis(500);
 /// State is republished at least this often, changed or not.
 const HEARTBEAT: Duration = Duration::from_secs(60);
@@ -69,75 +53,34 @@ const HEARTBEAT: Duration = Duration::from_secs(60);
 /// actually has. The HTTP API accepts the longer legacy list.
 const SELECTABLE: &[u8] = &[0x30, 0xa0, 0x10, 0x20, 0x41];
 
-const SUBSCRIBE_MAXIMUM: usize = 2;
-const RECEIVE_MAXIMUM: usize = 1;
-const SEND_MAXIMUM: usize = 1;
-
-type Session<'a, 'c, 's> = Client<
-    'a,
-    'c,
-    TcpSocket<'s>,
-    AllocBuffer,
-    SUBSCRIBE_MAXIMUM,
-    RECEIVE_MAXIMUM,
-    SEND_MAXIMUM,
-    0,
-    0,
-    0,
-    0,
->;
-type ClientError<'c> = MqttError<'c, 0>;
-
-static CONNECTED: AtomicBool = AtomicBool::new(false);
-
 /// Whether the broker connection is up, for the status API.
 pub fn connected() -> bool {
-    CONNECTED.load(Ordering::Relaxed)
+    mqtt::connected()
 }
 
-/// Every topic this board uses, built once.
-struct Topics {
-    /// `epson-<mac>`: the device's identity in Home Assistant. The MAC
-    /// rather than the hostname, so a rename keeps the device's history.
-    id: String,
-    hostname: &'static str,
-    prefix: &'static str,
+/// The projector, as the session sees it.
+struct Projector {
     root: String,
-    status: String,
     state: String,
-    commands: String,
-    home_assistant_status: String,
+    device_name: &'static str,
+    next_tick: Instant,
+    /// The snapshot generation last published, and when.
+    published: Option<(u32, Instant)>,
 }
 
-impl Topics {
-    fn new(settings: &Mqtt<'static>, hostname: &'static str, mac: [u8; 6]) -> Self {
-        let mut id = String::from("epson-");
-        for byte in mac {
-            let _ = write!(id, "{byte:02x}");
-        }
-        let root = format!("epson/{hostname}");
-        Topics {
-            id,
-            hostname,
-            prefix: settings.discovery_prefix,
-            status: format!("{root}/status"),
-            state: format!("{root}/state"),
-            commands: format!("{root}/+/set"),
-            home_assistant_status: format!("{}/status", settings.discovery_prefix),
-            root,
-        }
-    }
+impl Board for Projector {
+    fn discovery(&mut self, topics: &Topics) -> Vec<Message> {
+        // Discovery goes out on every (re)connect and Home Assistant
+        // restart; the state follows it straight away.
+        self.published = None;
 
-    /// Discovery configs: `(topic, payload)` per entity.
-    fn configs(&self) -> Vec<(String, String)> {
-        let device = format!(
-            r#""device":{{"identifiers":["{id}"],"name":"Epson projector","manufacturer":"Epson","model":"Home Cinema 5030UB","sw_version":"{version}","configuration_url":"http://{host}.local/"}},"availability_topic":"{status}","state_topic":"{state}""#,
-            id = self.id,
-            version = crate::VERSION,
-            host = self.hostname,
-            status = self.status,
-            state = self.state,
-        );
+        let device = Device {
+            name: self.device_name,
+            manufacturer: "Epson",
+            model: "Home Cinema 5030UB",
+            sw_version: crate::VERSION,
+            ..Device::DEFAULT
+        };
         let mut options = String::new();
         for (i, label) in SELECTABLE
             .iter()
@@ -148,19 +91,18 @@ impl Topics {
             if i > 0 {
                 options.push(',');
             }
-            let _ = write!(options, "\"{label}\"");
+            let _ = write!(options, "{}", Json(label));
         }
-        let entity = |component: &str, key: &str, body: String| {
-            (
-                format!("{}/{component}/{}/{key}/config", self.prefix, self.id),
-                format!(
-                    r#"{{"unique_id":"{id}-{key}","object_id":"{host}_{key}",{body},{device}}}"#,
-                    id = self.id,
-                    host = self.hostname,
-                ),
+        let state = Json(&self.state);
+        let root = &self.root;
+        let entity = |component: &str, key: &str, fields: String| {
+            topics.entity(
+                component,
+                key,
+                &format!(r#""state_topic":{state},{fields}"#),
+                &device,
             )
         };
-        let root = &self.root;
         alloc::vec![
             entity(
                 "switch",
@@ -213,6 +155,46 @@ impl Topics {
             ),
         ]
     }
+
+    fn subscriptions(&self, _topics: &Topics) -> Vec<String> {
+        alloc::vec![format!("{}/+/set", self.root)]
+    }
+
+    /// The state when it has changed, and once a minute regardless.
+    async fn next(&mut self) -> Message {
+        loop {
+            // The only await: cancelled here, nothing is lost.
+            Timer::at(self.next_tick).await;
+            let now = Instant::now();
+            self.next_tick = now + TICK;
+            let snapshot = projector::snapshot();
+            let due = match self.published {
+                None => true,
+                Some((generation, at)) => {
+                    generation != snapshot.generation || now >= at + HEARTBEAT
+                }
+            };
+            if due {
+                self.published = Some((snapshot.generation, now));
+                return Message::retained(self.state.clone(), state_json(&snapshot));
+            }
+        }
+    }
+
+    fn on_message(&mut self, topic: &str, payload: &[u8], retained: bool) {
+        // A retained command would replay on every reconnect.
+        if retained {
+            return;
+        }
+        let text = core::str::from_utf8(payload).unwrap_or("?");
+        match command(topic, payload, &self.root) {
+            Some(request) => {
+                logln!("mqtt: {topic} {text:?} -> {request:?}");
+                projector::request(request);
+            }
+            None => logln!("mqtt: ignored {topic} {text:?}"),
+        }
+    }
 }
 
 /// The state object, from the projector's snapshot.
@@ -252,297 +234,19 @@ fn state_json(s: &projector::Snapshot) -> String {
 #[embassy_executor::task]
 pub async fn mqtt_task(
     stack: Stack<'static>,
-    settings: Mqtt<'static>,
+    config: MqttConfig<'static>,
     hostname: &'static str,
     mac: [u8; 6],
 ) -> ! {
-    let topics = Topics::new(&settings, hostname, mac);
-    let mut retry = FIRST_RETRY;
-    loop {
-        stack.wait_config_up().await;
-        let mut connected = false;
-        let error = session(stack, &settings, &topics, &mut connected).await;
-        CONNECTED.store(false, Ordering::Relaxed);
-        if connected {
-            retry = FIRST_RETRY;
-            logln!(
-                "mqtt: connection lost ({error}); reconnecting in {} s",
-                retry.as_secs()
-            );
-        } else {
-            logln!(
-                "mqtt: could not connect to {}:{} ({error}); trying again in {} s",
-                settings.host,
-                settings.port,
-                retry.as_secs()
-            );
-        }
-        Timer::after(retry).await;
-        if !connected {
-            retry = (retry * 2).min(MAX_RETRY);
-        }
-    }
-}
-
-enum Error {
-    Resolve(dns::Error),
-    NoAddress,
-    Connect(ConnectError),
-    ConnectTimeout,
-    Topic,
-    Mqtt(String),
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::Resolve(e) => write!(f, "name did not resolve: {e:?}"),
-            Error::NoAddress => f.write_str("name resolved to no IPv4 address"),
-            Error::Connect(e) => write!(f, "TCP connect failed: {e:?}"),
-            Error::ConnectTimeout => f.write_str("TCP connect timed out"),
-            Error::Topic => f.write_str("a topic built from the settings is not valid"),
-            Error::Mqtt(e) => write!(f, "{e}"),
-        }
-    }
-}
-
-async fn session(
-    stack: Stack<'static>,
-    settings: &Mqtt<'_>,
-    topics: &Topics,
-    connected: &mut bool,
-) -> Error {
-    let Some(status) = topic(&topics.status) else {
-        return Error::Topic;
+    let topics = Topics::new("epson", hostname, mac, &config);
+    let mut board = Projector {
+        root: topics.root.clone(),
+        state: topics.topic("state"),
+        device_name: config.device_name.unwrap_or(DEFAULT_DEVICE_NAME),
+        next_tick: Instant::now(),
+        published: None,
     };
-    let (Some(home_assistant), Some(commands)) = (
-        filter(&topics.home_assistant_status),
-        filter(&topics.commands),
-    ) else {
-        return Error::Topic;
-    };
-    let Ok(client_id) = MqttString::from_str(&topics.id) else {
-        return Error::Topic;
-    };
-
-    let will = WillOptions::new(
-        status.as_borrowed(),
-        MqttBinary::from_slice_unchecked(b"offline"),
-    )
-    .retain();
-    let options = ConnectOptions::new()
-        .clean_start()
-        .keep_alive(KeepAlive::Seconds(KEEP_ALIVE))
-        .maximum_packet_size(MAX_PACKET)
-        .will(will);
-
-    let address = match stack.dns_query(settings.host, DnsQueryType::A).await {
-        Ok(addresses) => match addresses.first() {
-            Some(&address) => address,
-            None => return Error::NoAddress,
-        },
-        Err(e) => return Error::Resolve(e),
-    };
-
-    let mut rx = [0u8; SOCKET_BUFFER];
-    let mut tx = [0u8; SOCKET_BUFFER];
-    let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
-    socket.set_timeout(Some(Duration::from_secs(
-        u64::from(KEEP_ALIVE.get()) * 3 / 2,
-    )));
-    match with_timeout(CONNECT_TIMEOUT, socket.connect((address, settings.port))).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return Error::Connect(e),
-        Err(_) => {
-            socket.abort();
-            return Error::ConnectTimeout;
-        }
-    }
-
-    let mut buffer = AllocBuffer;
-    let mut client = Session::new(&mut buffer);
-    let Err(failure) = converse(
-        &mut client,
-        socket,
-        &options,
-        client_id,
-        status.as_borrowed(),
-        [home_assistant, commands],
-        settings,
-        topics,
-        connected,
-    )
-    .await;
-
-    let fatal = matches!(
-        failure,
-        MqttError::Network(_)
-            | MqttError::Server
-            | MqttError::Alloc
-            | MqttError::Disconnect { .. }
-            | MqttError::EnhancedAuthFailed(_)
-            | MqttError::RecoveryRequired
-    );
-    let error = Error::Mqtt(format!("{failure:?}"));
-    let socket = if fatal {
-        client.abort().await.ok()
-    } else {
-        client.disconnect(&DisconnectOptions::new()).await.ok()
-    };
-    if let Some(mut socket) = socket {
-        socket.abort();
-        let _ = with_timeout(Duration::from_secs(1), socket.flush()).await;
-    }
-    error
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn converse<'c, 's>(
-    client: &mut Session<'_, 'c, 's>,
-    socket: TcpSocket<'s>,
-    options: &ConnectOptions<'_>,
-    client_id: MqttString<'_>,
-    status: TopicName<'_>,
-    filters: [TopicFilter<'_>; 2],
-    settings: &Mqtt<'_>,
-    topics: &Topics,
-    connected: &mut bool,
-) -> Result<Infallible, ClientError<'c>> {
-    client
-        .connect(socket, options, Some(client_id.as_borrowed()))
-        .await?;
-    *connected = true;
-    CONNECTED.store(true, Ordering::Relaxed);
-    logln!(
-        "mqtt: connected to {}:{} as {}",
-        settings.host,
-        settings.port,
-        topics.id
-    );
-
-    for filter in filters {
-        client
-            .subscribe(filter, &SubscriptionOptions::new())
-            .await?;
-    }
-    client
-        .publish(
-            &PublicationOptions::new(TopicReference::Name(status)).retain(),
-            "online".into(),
-        )
-        .await?;
-    announce(client, topics).await?;
-
-    let keep_alive = match client.shared_config().keep_alive {
-        KeepAlive::Seconds(seconds) => Duration::from_secs(u64::from(seconds.get())),
-        KeepAlive::Infinite => Duration::from_secs(u64::from(KEEP_ALIVE.get())),
-    };
-    let ping_every = keep_alive / 2;
-    let mut next_ping = Instant::now() + ping_every;
-    let mut next_tick = Instant::now();
-    let mut published: Option<(u32, Instant)> = None;
-
-    loop {
-        match select(client.poll_header(), Timer::at(next_tick)).await {
-            Either::First(header) => {
-                let event = client.poll_body(header?).await?;
-                if handle(event, topics) {
-                    logln!("mqtt: Home Assistant started; announcing again");
-                    announce(client, topics).await?;
-                    published = None;
-                }
-            }
-            Either::Second(()) => {
-                let now = Instant::now();
-                next_tick = now + TICK;
-                if now >= next_ping {
-                    client.ping().await?;
-                    next_ping = now + ping_every;
-                }
-                let snapshot = projector::snapshot();
-                let due = match published {
-                    None => true,
-                    Some((generation, at)) => {
-                        generation != snapshot.generation || now >= at + HEARTBEAT
-                    }
-                };
-                if due {
-                    publish(client, &topics.state, &state_json(&snapshot), true).await?;
-                    published = Some((snapshot.generation, now));
-                }
-            }
-        }
-    }
-}
-
-async fn announce<'c>(
-    client: &mut Session<'_, 'c, '_>,
-    topics: &Topics,
-) -> Result<(), ClientError<'c>> {
-    for (topic, payload) in topics.configs() {
-        publish(client, &topic, &payload, true).await?;
-    }
-    Ok(())
-}
-
-async fn publish<'c>(
-    client: &mut Session<'_, 'c, '_>,
-    topic_name: &str,
-    payload: &str,
-    retain: bool,
-) -> Result<(), ClientError<'c>> {
-    let Some(name) = topic(topic_name) else {
-        logln!("mqtt: not a topic MQTT allows: {topic_name}");
-        return Ok(());
-    };
-    let mut options = PublicationOptions::new(TopicReference::Name(name));
-    if retain {
-        options = options.retain();
-    }
-    client.publish(&options, payload.into()).await?;
-    Ok(())
-}
-
-/// Acts on an incoming message. `true` when Home Assistant announced it has
-/// (re)started, which is the cue to announce again.
-fn handle(event: Event<'_, 0, 0>, topics: &Topics) -> bool {
-    match event {
-        Event::Publish(publish) => {
-            let Some(name) = publish.topic.name() else {
-                return false;
-            };
-            let name: &MqttString<'_> = name.as_ref();
-            let name = name.as_str();
-            let message = &*publish.message;
-            if name == topics.home_assistant_status {
-                return message == b"online" && !publish.retain;
-            }
-            // A retained command would replay on every reconnect.
-            if publish.retain {
-                return false;
-            }
-            if let Some(request) = command(name, message, &topics.root) {
-                logln!(
-                    "mqtt: {name} {:?} -> {request:?}",
-                    core::str::from_utf8(message).unwrap_or("?")
-                );
-                projector::request(request);
-            } else {
-                logln!(
-                    "mqtt: ignored {name} {:?}",
-                    core::str::from_utf8(message).unwrap_or("?")
-                );
-            }
-        }
-        Event::Suback(suback) if suback.reason_code.is_erroneous() => {
-            logln!(
-                "mqtt: broker refused a subscription ({:?})",
-                suback.reason_code
-            );
-        }
-        _ => {}
-    }
-    false
+    mqtt::run(stack, &config, &topics, &mut board).await
 }
 
 /// A command topic and payload as a [`Request`].
@@ -565,12 +269,4 @@ fn command(topic: &str, payload: &[u8], root: &str) -> Option<Request> {
             .map(|s| Request::Source(s.code)),
         _ => None,
     }
-}
-
-fn topic(name: &str) -> Option<TopicName<'_>> {
-    TopicName::new(MqttString::from_str(name).ok()?)
-}
-
-fn filter(name: &str) -> Option<TopicFilter<'_>> {
-    TopicFilter::new(MqttString::from_str(name).ok()?)
 }
