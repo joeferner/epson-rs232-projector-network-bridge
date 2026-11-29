@@ -31,7 +31,8 @@ use picoserve::Router;
 use picoserve::extract::Json as JsonBody;
 use picoserve::response::{IntoResponse, Json, StatusCode};
 use picoserve::routing::{get, post, post_service};
-use rpi_kickstart::config::{MqttSettings, unspanned};
+use rpi_kickstart::config::{MqttSettings, SyslogSettings, unspanned};
+use rpi_kickstart::console::Level;
 use rpi_kickstart::site::Site;
 use rpi_kickstart::{ota, web};
 use rpi_loader_ota::Format;
@@ -304,6 +305,9 @@ struct SettingsView {
     mqtt_port: String,
     mqtt_discovery_prefix: String,
     mqtt_device_name: String,
+    syslog_host: String,
+    syslog_port: String,
+    syslog_level: String,
 }
 
 async fn settings() -> impl IntoResponse {
@@ -326,6 +330,18 @@ async fn settings() -> impl IntoResponse {
             .and_then(|m| m.device_name)
             .map(String::from)
             .unwrap_or_default(),
+        syslog_host: config
+            .syslog
+            .map(|s| String::from(s.host))
+            .unwrap_or_default(),
+        syslog_port: config
+            .syslog
+            .map(|s| alloc::format!("{}", s.port))
+            .unwrap_or_default(),
+        syslog_level: config
+            .syslog
+            .map(|s| String::from(level_name(s.level)))
+            .unwrap_or_default(),
     });
     let status = if view.is_some() {
         StatusCode::OK
@@ -347,6 +363,22 @@ struct SettingsForm {
     mqtt_discovery_prefix: heapless::String<128>,
     #[serde(default)]
     mqtt_device_name: heapless::String<256>,
+    #[serde(default)]
+    syslog_host: heapless::String<128>,
+    #[serde(default)]
+    syslog_port: heapless::String<8>,
+    #[serde(default)]
+    syslog_level: heapless::String<16>,
+}
+
+/// The `[syslog]` table's name for `level`.
+fn level_name(level: Level) -> &'static str {
+    match level {
+        Level::Crit => "crit",
+        Level::Error => "error",
+        Level::Warning => "warning",
+        Level::Info => "info",
+    }
 }
 
 #[derive(Serialize)]
@@ -391,6 +423,23 @@ async fn apply_settings(form: &SettingsForm) -> Result<String, String> {
             ..MqttSettings::new(host)
         })
     };
+    let syslog_host = form.syslog_host.trim();
+    let syslog = if syslog_host.is_empty() {
+        None
+    } else {
+        let port = match form.syslog_port.trim() {
+            "" => None,
+            port => Some(unspanned(port.parse::<u16>().map_err(|_| {
+                alloc::format!("syslog port is not a number from 1 to 65535: {port:?}")
+            })?)),
+        };
+        let level = form.syslog_level.trim();
+        Some(SyslogSettings {
+            port,
+            level: (!level.is_empty()).then(|| unspanned(String::from(level))),
+            ..SyslogSettings::new(syslog_host)
+        })
+    };
     let hostname = match form.hostname.trim() {
         "" => current.hostname,
         name => name,
@@ -398,6 +447,7 @@ async fn apply_settings(form: &SettingsForm) -> Result<String, String> {
     let file = config::File {
         hostname: Some(unspanned(String::from(hostname))),
         mqtt,
+        syslog,
     };
     match storage::CARD
         .with(|volume| config::save(volume, &file))

@@ -39,7 +39,7 @@ rpi-hal-embassy = { version = "0.11.0", default-features = false, features = [
 # file, Ethernet discovery, the web server with OTA, and mDNS. `console-ring`
 # keeps the console in RAM for `GET /api/v1/log`, since nothing is usually
 # on the UART. `mqtt` is the Home Assistant session (shared with the IR
-# receiver board).
+# receiver board). `syslog` sends the console to the log collector.
 rpi-kickstart = { version = "0.5.0", default-features = false, features = [
     "console",
     "console-ring",
@@ -52,6 +52,7 @@ rpi-kickstart = { version = "0.5.0", default-features = false, features = [
     "ota",
     "mdns",
     "mqtt",
+    "syslog",
     "net",
     "ethernet",
 ] }
@@ -93,7 +94,7 @@ static_cell = "2.1.1"
 # The rpi-hal changes this board needs are merged but not released yet:
 # the PL2303 driver, `net::Hardware::other_usb`, `console-ring`, the
 # split-OUT and mailbox fixes (joeferner/rpi-hal #184-#189) and
-# rpi-kickstart's shared `mqtt` session (#191).
+# rpi-kickstart's shared `mqtt` session (#191) and `syslog`.
 #
 # Until a release carries them, every rpi-hal crate comes from rpi-hal's
 # `main` branch, at the commit Cargo.lock pins (`cargo update -p rpi-hal`

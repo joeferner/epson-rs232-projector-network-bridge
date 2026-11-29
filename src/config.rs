@@ -9,8 +9,11 @@ use alloc::string::String;
 use core::cell::RefCell;
 
 use critical_section::Mutex;
-use rpi_kickstart::config::{self as settings, At, MqttSettings, Problem, Spanned, value};
+use rpi_kickstart::config::{
+    self as settings, At, MqttSettings, Problem, Spanned, SyslogSettings, value,
+};
 use rpi_kickstart::mqtt::MqttConfig;
+use rpi_kickstart::syslog::SyslogConfig;
 
 use crate::storage::Volume;
 
@@ -47,6 +50,7 @@ pub fn current() -> Option<Config<'static>> {
 pub struct Config<'a> {
     pub hostname: &'a str,
     pub mqtt: Option<MqttConfig<'a>>,
+    pub syslog: Option<SyslogConfig<'a>>,
 }
 
 impl Default for Config<'_> {
@@ -54,6 +58,7 @@ impl Default for Config<'_> {
         Config {
             hostname: DEFAULT_HOSTNAME,
             mqtt: None,
+            syslog: None,
         }
     }
 }
@@ -66,6 +71,9 @@ pub struct File {
     #[serde(skip_serializing_if = "Option::is_none")]
     /// `[mqtt]`, rpi-kickstart's shared table.
     pub mqtt: Option<MqttSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    /// `[syslog]`, rpi-kickstart's shared table.
+    pub syslog: Option<SyslogSettings>,
 }
 
 /// Parses and checks the file's text.
@@ -84,6 +92,9 @@ fn check(file: &File) -> Result<Config<'static>, Problem> {
     }
     if let Some(mqtt) = &file.mqtt {
         config.mqtt = Some(mqtt.check()?.leak());
+    }
+    if let Some(syslog) = &file.syslog {
+        config.syslog = Some(syslog.check()?.leak());
     }
     Ok(config)
 }
