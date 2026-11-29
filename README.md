@@ -34,11 +34,11 @@ make test       # the ESC/VP21 protocol crate's tests, on the host
 make pre-commit # build, fmt, clippy, test, kernel
 ```
 
-> **rpi-hal is patched in from `tmp/rpi-hal`** (branch
-> `usb-class-requests-shared-bus`) until two changes are released: kickstart's
-> `net::Hardware::other_usb`, so the Ethernet bus walk hands over the PL2303,
-> and the HAL's `usb::control::class_out`, which sends the PL2303's line coding.
-> See `[patch.crates-io]` in `Cargo.toml`.
+> **rpi-hal comes from its `main` branch on GitHub** until a release carries
+> what this board needs: the PL2303 driver, `net::Hardware::other_usb`,
+> `console-ring`, and the split-OUT and mailbox fixes (joeferner/rpi-hal
+> #184–#189). `Cargo.lock` pins the commit; `cargo update -p rpi-hal` moves
+> it. See `[patch.crates-io]` in `Cargo.toml`.
 
 ## First card
 

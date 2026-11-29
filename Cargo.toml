@@ -93,22 +93,24 @@ resident-fat = { version = "0.3.0", default-features = false, features = [
 critical-section = { version = "1.2.0", default-features = false }
 static_cell = "2.1.1"
 
-# The rpi-hal changes this board needs are not released yet:
+# The rpi-hal changes this board needs are merged but not released yet:
 #
-# - `rpi-kickstart`'s `net::Hardware::other_usb`, so the Ethernet walk hands
-#   over the PL2303 that shares the LAN9514's bus instead of stopping at the
-#   Ethernet chip; and
-# - `rpi-hal`'s `usb::control::class_out`, for the PL2303's line coding.
+# - rpi-kickstart's `net::Hardware::other_usb` (joeferner/rpi-hal#187), so
+#   the Ethernet walk hands over the PL2303 sharing the LAN9514's bus;
+# - rpi-kickstart's `console-ring` (#188), behind `GET /api/v1/log`;
+# - rpi-hal's `usb::pl2303` (#189) and the `class_out` it needs (#186); and
+# - rpi-hal's fixes for split OUT transfers (#185) and mailbox buffers
+#   (#184), without which the serial link and the SD card do not work.
 #
-# Until they are, every rpi-hal crate comes from a local checkout at
-# tmp/rpi-hal (branch `usb-class-requests-shared-bus`). All four are
-# patched together so the graph holds exactly one rpi-hal. Drop this table
-# once a release carries both changes.
+# Until a release carries them, every rpi-hal crate comes from rpi-hal's
+# `main` branch, at the commit Cargo.lock pins (`cargo update -p rpi-hal`
+# moves it). All four are patched together so the graph holds exactly one
+# rpi-hal. Drop this table once the release is out.
 [patch.crates-io]
-rpi-hal = { path = "tmp/rpi-hal/hal" }
-rpi-hal-embassy = { path = "tmp/rpi-hal/embassy" }
-rpi-kickstart = { path = "tmp/rpi-hal/kickstart" }
-rpi-loader-ota = { path = "tmp/rpi-hal/loader/ota" }
+rpi-hal = { git = "https://github.com/joeferner/rpi-hal", branch = "main" }
+rpi-hal-embassy = { git = "https://github.com/joeferner/rpi-hal", branch = "main" }
+rpi-kickstart = { git = "https://github.com/joeferner/rpi-hal", branch = "main" }
+rpi-loader-ota = { git = "https://github.com/joeferner/rpi-hal", branch = "main" }
 
 # There is no unwinder on bare metal.
 [profile.dev]
